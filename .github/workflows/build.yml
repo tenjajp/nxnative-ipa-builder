@@ -1,0 +1,694 @@
+
+name: NxNative - Generic IPA Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Choose the target device and texture support path"
+        required: true
+        type: choice
+        default: "iPhone 15 Pro/Pro Max or newer (standard)"
+        options:
+          - "iPhone 15 or older (BC fallback)"
+          - "iPhone 15 Pro/Pro Max or newer (standard)"
+      profile_id:
+        description: "Optional nxnative profile ID override (leave blank for automatic detection)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout BC fallback version
+        if: inputs.device == 'iPhone 15 or older (BC fallback)'
+        uses: actions/checkout@v4
+        with:
+          repository: mianmuhammadse/nxnative
+          ref: d158df611bf2f3fa315c4f16585575cdfdb2a1d3
+
+      - name: Checkout standard nxnative version
+        if: inputs.device == 'iPhone 15 Pro/Pro Max or newer (standard)'
+        uses: actions/checkout@v4
+        with:
+          repository: seedds/nxnative
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Select Xcode 26.6
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.6"
+
+      - name: Patch iOS 27-only API for older Xcode SDKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          # CMMotionManager.deviceMotionBody exists only in the iOS 27 SDK (Xcode 27).
+          # GitHub's macos-latest image tops out at Xcode 26.x, so guard that one line
+          # at compile time. With Xcode 27 the guard is true and nothing changes.
+          python - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path("dm/ios/Sources/DmGamepad.m")
+          if not path.is_file():
+              print("::notice::DmGamepad.m not found; nothing to patch.")
+              sys.exit(0)
+
+          text = path.read_text(encoding="utf-8")
+
+          if "deviceMotionBody" not in text:
+              print("::notice::No deviceMotionBody use; nothing to patch.")
+              sys.exit(0)
+
+          if re.search(r"#if[^\n]*__IPHONE_27_0[^\n]*\n[^\n]*deviceMotionBody", text):
+              print("::notice::deviceMotionBody is already guarded.")
+              sys.exit(0)
+
+          pattern = re.compile(
+              r"^[ \t]*if \(@available\(iOS 27\.0, \*\)\) \{ g_motion\.deviceMotionBody = body;[^\n]*$",
+              re.M,
+          )
+          match = pattern.search(text)
+          if not match:
+              print("::warning::deviceMotionBody found but the line has a new shape; not patched.")
+              sys.exit(0)
+
+          guarded = (
+              "#if defined(__IPHONE_27_0)   // only with an SDK that has CMMotionManager.deviceMotionBody\n"
+              + match.group(0)
+              + "\n#else\n    (void)body;\n#endif"
+          )
+          path.write_text(
+              text[: match.start()] + guarded + text[match.end():],
+              encoding="utf-8",
+          )
+          print("Patched dm/ios/Sources/DmGamepad.m")
+          PY
+          grep -n -B1 -A3 "deviceMotionBody = body" dm/ios/Sources/DmGamepad.m | cut -c1-140
+
+      - name: Patch MetalFX iOS 27-only properties for older Xcode SDKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          # MTL4FXTemporalScaler.colorContentOffsetX/Y, depthContentOffsetX/Y,
+          # motionContentOffsetX/Y and outputOffsetX/Y exist only in the iOS 27 SDK.
+          # The host already checks @available at run time, but that does not help
+          # the compiler: with the Xcode 26.x SDK the properties are unknown, so
+          # guard the block at compile time. With Xcode 27 nothing changes.
+          python - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path("dm/gfx/nvn/nvn_mtl.m")
+          if not path.is_file():
+              print("::warning::dm/gfx/nvn/nvn_mtl.m not found; nothing to patch.")
+              sys.exit(0)
+
+          text = path.read_text(encoding="utf-8")
+
+          if "colorContentOffsetX" not in text:
+              print("::notice::No colorContentOffsetX use; nothing to patch.")
+              sys.exit(0)
+
+          if re.search(r"#if[^\n]*__IPHONE_27_0[^\n]*\n[^\n]*@available\(macOS 27\.0, iOS 27\.0, \*\)\) \{[^\n]*\n[^\n]*colorContentOffsetX", text):
+              print("::notice::MetalFX content offsets are already guarded.")
+              sys.exit(0)
+
+          pattern = re.compile(
+              r"^([ \t]*)if \(@available\(macOS 27\.0, iOS 27\.0, \*\)\) \{[^\n]*\n"
+              r"(?:(?!^\1\}).*\n)*?"
+              r"[^\n]*colorContentOffsetX[^\n]*\n"
+              r"(?:(?!^\1\}).*\n)*"
+              r"^\1\}[^\n]*\n",
+              re.M,
+          )
+          match = pattern.search(text)
+          if not match:
+              print("::error::colorContentOffsetX found but its block has a new shape; not patched.")
+              sys.exit(1)
+
+          guarded = (
+              "#if defined(__IPHONE_27_0)   // only with an SDK that has the MetalFX content offsets\n"
+              + match.group(0)
+              + "#endif\n"
+          )
+          path.write_text(
+              text[: match.start()] + guarded + text[match.end():],
+              encoding="utf-8",
+          )
+          print("Patched dm/gfx/nvn/nvn_mtl.m")
+          PY
+          grep -n -B1 -A1 "colorContentOffsetX\|__IPHONE_27_0" dm/gfx/nvn/nvn_mtl.m | cut -c1-140
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install xcodegen zstd spirv-cross glslang unar
+          python -m pip install --upgrade pip
+          python -m pip install \
+            lz4 "capstone>=5,<6" fonttools zbic backports.zstd gdown
+          echo "Python used for the build: $(command -v python)"
+          python - <<'PY'
+          import importlib, sys
+          missing = []
+          for m in ("lz4", "capstone", "fontTools", "zbic", "backports.zstd", "gdown"):
+              try:
+                  importlib.import_module(m)
+              except Exception as e:
+                  missing.append(f"{m} ({e})")
+          if missing:
+              sys.exit("Missing Python modules: " + ", ".join(missing))
+          print("All required Python modules import OK")
+          PY
+
+      - name: Preflight (Metal and shader toolchain)
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+            echo "Metal toolchain missing, downloading..."
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk iphoneos metal --version
+          which spirv-cross
+          which glslangValidator || which glslang
+          which xcodegen
+          dotnet --version
+          python --version
+          df -h /
+
+      - name: Download game files and keys
+        env:
+          GAME_URL: ${{ secrets.Game_URL }}
+          UPDATE_URL: ${{ secrets.Update_URL }}
+          DLC_URL: ${{ secrets.DLC_URL }}
+          KEYS_URL: ${{ secrets.Keys_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/nxnative"
+          mkdir -p "$WORK"
+
+          download_file() {
+            local url="$1"
+            local output="$2"
+            local file_id
+
+            if [[ -z "${url:-}" ]]; then
+              echo "::error::A required download URL is empty."
+              exit 1
+            fi
+
+            file_id="$(python - "$url" <<'PY'
+          import re
+          import sys
+          from urllib.parse import urlparse, parse_qs
+
+          url = sys.argv[1].strip()
+          parsed = urlparse(url)
+          query = parse_qs(parsed.query)
+          file_id = None
+
+          if parsed.netloc.lower() in (
+              "drive.google.com",
+              "www.drive.google.com",
+          ):
+              match = re.search(r"/file/d/([^/]+)", parsed.path)
+              if match:
+                  file_id = match.group(1)
+              elif query.get("id"):
+                  file_id = query["id"][0]
+
+          if not file_id and re.fullmatch(
+              r"[-A-Za-z0-9_]{20,}", url
+          ):
+              file_id = url
+
+          if not file_id:
+              raise SystemExit(
+                  "Could not extract a Google Drive file ID."
+              )
+
+          print(file_id)
+          PY
+          )"
+
+            echo "Downloading $(basename "$output")..."
+            gdown --quiet "$file_id" -O "$output"
+
+            if [[ ! -s "$output" ]]; then
+              echo "::error::Downloaded file is empty."
+              exit 1
+            fi
+
+            file "$output"
+          }
+
+          download_file "$GAME_URL" "$WORK/game.download"
+          download_file "$KEYS_URL" "$WORK/prod.keys"
+
+          if [[ -n "${UPDATE_URL:-}" ]]; then
+            download_file "$UPDATE_URL" "$WORK/update.download"
+          else
+            echo "No UPDATE_URL configured; continuing without an update."
+          fi
+
+          if [[ -n "${DLC_URL:-}" ]]; then
+            download_file "$DLC_URL" "$WORK/dlc.download"
+          else
+            echo "No DLC_URL configured; continuing without DLC."
+          fi
+
+          chmod 600 "$WORK/prod.keys"
+
+      - name: Extract RAR archives or accept direct game packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/nxnative"
+          GAME_DIR="$RUNNER_TEMP/GameFiles"
+          mkdir -p "$GAME_DIR"
+
+          python - "$WORK" "$GAME_DIR" <<'PY'
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          game_dir = Path(sys.argv[2])
+          package_extensions = {
+              ".nsp", ".xci", ".nsz", ".xcz"
+          }
+          rar_signatures = (
+              b"Rar!\x1a\x07\x00",
+              b"Rar!\x1a\x07\x01\x00",
+          )
+
+          def validate_package(path):
+              with path.open("rb") as f:
+                  header = f.read(0x104)
+
+              magic = header[:4]
+              suffix = path.suffix.lower()
+
+              if suffix in (".nsp", ".nsz") and magic != b"PFS0":
+                  raise SystemExit(
+                      f"Invalid {suffix} package signature: {path.name}"
+                  )
+
+              # An XCI / XCZ card image has its "HEAD" magic at 0x100
+              # (after the 0x100-byte signature), not at the start.
+              if suffix in (".xci", ".xcz") and header[0x100:0x104] != b"HEAD":
+                  raise SystemExit(
+                      f"Invalid {suffix} package signature: {path.name}"
+                  )
+
+          def add_package(source, label):
+              target = game_dir / source.name
+
+              if target.exists():
+                  raise SystemExit(
+                      "Duplicate package filename: " + source.name
+                  )
+
+              validate_package(source)
+              shutil.copy2(source, target)
+
+              print(
+                  f"Added {label}: {target.name} "
+                  f"({target.stat().st_size:,} bytes)"
+              )
+
+          def process_download(label):
+              source = work / f"{label}.download"
+
+              if not source.exists():
+                  print(f"No {label} download; skipping.")
+                  return
+
+              with source.open("rb") as f:
+                  signature = f.read(0x104)
+
+              is_rar = any(
+                  signature.startswith(magic)
+                  for magic in rar_signatures
+              )
+
+              if is_rar:
+                  extract_dir = work / f"extracted-{label}"
+                  extract_dir.mkdir(parents=True, exist_ok=True)
+
+                  print(f"{label}: RAR archive detected; extracting.")
+
+                  subprocess.run(
+                      [
+                          "unar",
+                          "-o",
+                          str(extract_dir),
+                          str(source),
+                      ],
+                      check=True,
+                  )
+
+                  packages = sorted(
+                      p for p in extract_dir.rglob("*")
+                      if p.is_file()
+                      and p.suffix.lower() in package_extensions
+                  )
+
+                  if not packages:
+                      raise SystemExit(
+                          f"No NSP/XCI/NSZ/XCZ packages found "
+                          f"in the {label} RAR archive."
+                      )
+
+                  for package in packages:
+                      add_package(package, label)
+
+              else:
+                  print(
+                      f"{label}: not a RAR archive; "
+                      "checking as a direct package."
+                  )
+
+                  if signature[:4] == b"PFS0":
+                      extension = ".nsp"
+                  elif signature[0x100:0x104] == b"HEAD":
+                      extension = ".xci"
+                  else:
+                      raise SystemExit(
+                          f"{label} is not a recognized RAR archive "
+                          "or direct NSP/XCI package. "
+                          "Direct downloads must be NSP or XCI files."
+                      )
+
+                  target = game_dir / f"{label}{extension}"
+
+                  if target.exists():
+                      raise SystemExit(
+                          f"Output package already exists: {target.name}"
+                      )
+
+                  shutil.copy2(source, target)
+                  validate_package(target)
+
+                  print(
+                      f"Added direct package: {target.name} "
+                      f"({target.stat().st_size:,} bytes)"
+                  )
+
+          process_download("game")
+          process_download("update")
+          process_download("dlc")
+
+          packages = sorted(
+              p for p in game_dir.iterdir()
+              if p.is_file()
+              and p.suffix.lower() in package_extensions
+          )
+
+          if not packages:
+              raise SystemExit("No game packages were prepared.")
+
+          print("\n=== Prepared game packages ===")
+          for package in packages:
+              print(f"{package.name}: {package.stat().st_size:,} bytes")
+          PY
+
+          test -s "$WORK/prod.keys"
+
+      - name: Detect game title ID and select shader profile
+        env:
+          PROFILE_OVERRIDE: ${{ inputs.profile_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          GAME_DIR="$RUNNER_TEMP/GameFiles"
+
+          DETECTED_ID="$(python - "$GAME_DIR" <<'PY'
+          import re
+          import struct
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          extensions = {".nsp", ".xci", ".nsz", ".xcz"}
+
+          def pfs0_names(path):
+              try:
+                  with path.open("rb") as f:
+                      header = f.read(16)
+
+                      if len(header) != 16 or header[:4] != b"PFS0":
+                          return []
+
+                      count, string_size = struct.unpack_from(
+                          "<II", header, 4
+                      )
+
+                      if count > 100000 or string_size > 100000000:
+                          return []
+
+                      entries = f.read(count * 0x18)
+                      strings = f.read(string_size)
+
+                      if len(entries) != count * 0x18:
+                          return []
+
+                      names = []
+
+                      for i in range(count):
+                          offset = struct.unpack_from(
+                              "<I", entries, i * 0x18 + 0x10
+                          )[0]
+
+                          if offset >= len(strings):
+                              continue
+
+                          end = strings.find(b"\0", offset)
+
+                          if end < 0:
+                              continue
+
+                          names.append(
+                              strings[offset:end].decode(
+                                  errors="replace"
+                              )
+                          )
+
+                      return names
+
+              except (OSError, struct.error):
+                  return []
+
+          candidates = set()
+
+          for path in root.iterdir():
+              if not path.is_file() or path.suffix.lower() not in extensions:
+                  continue
+
+              for name in pfs0_names(path):
+                  match = re.fullmatch(
+                      r"([0-9A-Fa-f]{16})[0-9A-Fa-f]{16}\.tik",
+                      name,
+                  )
+
+                  if match:
+                      title_id = int(match.group(1), 16)
+
+                      if (title_id & 0xFFF) == 0:
+                          candidates.add(f"{title_id:016X}")
+
+              match = re.search(
+                  r"\[([0-9A-Fa-f]{16})\]",
+                  path.name,
+              )
+
+              if match:
+                  title_id = int(match.group(1), 16)
+
+                  if (title_id & 0xFFF) == 0:
+                      candidates.add(f"{title_id:016X}")
+
+          if len(candidates) > 1:
+              raise SystemExit(
+                  "Could not uniquely identify the base game's title ID. "
+                  f"Candidates found: {sorted(candidates)}. "
+                  "Set the profile_id input."
+              )
+
+          # An XCI card image has no ticket to read here, so none may be
+          # found: print nothing and let the build script identify the game.
+          print(next(iter(candidates)) if candidates else "")
+          PY
+          )"
+
+          PROFILE_ID="${PROFILE_OVERRIDE:-$DETECTED_ID}"
+          PROFILE_ID="$(echo "$PROFILE_ID" | tr '[:lower:]' '[:upper:]')"
+
+          if [[ -z "$PROFILE_ID" ]]; then
+            echo "::notice::Title ID not read here (XCI?); the build script will identify the game itself."
+            exit 0
+          fi
+
+          if [[ ! "$PROFILE_ID" =~ ^[0-9A-F]{16}$ ]]; then
+            echo "::error::Profile ID must be exactly 16 hexadecimal characters."
+            exit 1
+          fi
+
+          echo "Detected base title ID: $DETECTED_ID"
+          echo "Shader profile ID: $PROFILE_ID"
+          echo "DM_GAME=$PROFILE_ID" >> "$GITHUB_ENV"
+          echo "DETECTED_TITLE_ID=$DETECTED_ID" >> "$GITHUB_ENV"
+
+      - name: Shader toolchain check (non-fatal, prints real usage)
+        shell: bash
+        run: |
+          set +e
+          echo "Preparing shader toolchain for profile ${DM_GAME:-<auto>}"
+          mkdir -p "$RUNNER_TEMP/logs"
+          {
+            find . -name dmsh_chain.py -type f | while read -r c; do
+              echo "=== $c : file header ==="
+              sed -n '1,60p' "$c"
+              echo "=== $c : no args ==="
+              python "$c"
+              echo "=== $c : --check-tools ==="
+              python "$c" --check-tools
+            done
+          } 2>&1 | tee "$RUNNER_TEMP/logs/shader-chain.log"
+          exit 0
+
+      - name: Build unsigned IPA
+        shell: bash
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/nxnative"
+          GAME_DIR="$RUNNER_TEMP/GameFiles"
+          OUTPUT="$RUNNER_TEMP/NxNative.ipa"
+
+          mkdir -p "$RUNNER_TEMP/logs"
+
+          # Do not pipe xcodebuild into head: with pipefail the broken pipe
+          # makes xcodebuild abort (exit 134).
+          XCODE_VERSION="$(xcodebuild -version)"
+          echo "${XCODE_VERSION%%$'\n'*}"
+          EXTRA=()
+          if ! grep -q "Xcode 27.2" <<<"$XCODE_VERSION"; then
+            HELP="$(python scripts/build_ipa_from_nsp.py --help 2>&1 || true)"
+            if grep -q -- "--allow-other-metal" <<<"$HELP"; then
+              echo "::warning::Building with Xcode 26.6 and the untested Metal compiler (--allow-other-metal)."
+              EXTRA+=(--allow-other-metal)
+            else
+              echo "::warning::--allow-other-metal not found in the build script."
+            fi
+          fi
+
+          python scripts/build_ipa_from_nsp.py \
+            "$GAME_DIR" \
+            -k "$WORK/prod.keys" \
+            -o "$OUTPUT" \
+            ${EXTRA[@]+"${EXTRA[@]}"} 2>&1 | tee "$RUNNER_TEMP/logs/build.log"
+
+          if [[ ! -s "$OUTPUT" ]]; then
+            echo "::error::IPA build did not produce an output file."
+            exit 1
+          fi
+
+          echo "IPA successfully created: $OUTPUT"
+          ls -lh "$OUTPUT"
+
+      - name: Upload IPA to Cloudflare R2
+        id: r2
+        if: success()
+        continue-on-error: true
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ACCOUNT_ID:-}" || -z "${R2_ACCESS_KEY_ID:-}" || -z "${R2_SECRET_ACCESS_KEY:-}" || -z "${R2_BUCKET:-}" ]]; then
+            echo "::notice::R2_* secrets are not set; skipping the Cloudflare R2 upload."
+            exit 1
+          fi
+          brew install rclone
+          export RCLONE_CONFIG_R2_TYPE=s3
+          export RCLONE_CONFIG_R2_PROVIDER=Cloudflare
+          export RCLONE_CONFIG_R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID"
+          export RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
+          export RCLONE_CONFIG_R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          export RCLONE_CONFIG_R2_ACL=private
+          export RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
+          NAME="NxNative-${DM_GAME:-game}-$(date -u +%Y%m%d-%H%M).ipa"
+          DEST="R2:${R2_BUCKET}/NxNative-IPA/${NAME}"
+          rclone copyto "$RUNNER_TEMP/NxNative.ipa" "$DEST" \
+            --s3-chunk-size 64M --s3-upload-concurrency 8 \
+            --retries 5 --low-level-retries 20 -v --stats 60s
+          echo "Uploaded to R2: ${R2_BUCKET}/NxNative-IPA/${NAME}"
+          # A private download link that expires in 7 days (the S3 maximum).
+          LINK="$(rclone link "$DEST" --expire 7d)"
+          echo "::add-mask::$LINK"
+          {
+            echo "### IPA download (private link, valid 7 days)"
+            echo
+            echo "$LINK"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "The download link is on this run's Summary page."
+
+      - name: Upload IPA
+        if: success() && steps.r2.outcome != 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NxNative-IPA-${{ inputs.device == 'iPhone 15 or older (BC fallback)' && 'BC-Fallback' || 'Standard' }}
+          path: ${{ runner.temp }}/NxNative.ipa
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload build logs if available
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NxNative-Build-Logs
+          path: |
+            ${{ runner.temp }}/logs/
+            ${{ runner.temp }}/GameFiles/*_build/logs/
+            ${{ runner.temp }}/GameFiles/*_survey/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Clean up downloaded files and keys
+        if: always()
+        shell: bash
+        run: |
+          rm -rf \
+            "$RUNNER_TEMP/nxnative" \
+            "$RUNNER_TEMP/GameFiles"

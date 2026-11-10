@@ -623,55 +623,14 @@ jobs:
           echo "IPA successfully created: $OUTPUT"
           ls -lh "$OUTPUT"
 
-      - name: Upload IPA to Cloudflare R2
-        id: r2
-        if: success()
-        continue-on-error: true
-        env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -z "${R2_ACCOUNT_ID:-}" || -z "${R2_ACCESS_KEY_ID:-}" || -z "${R2_SECRET_ACCESS_KEY:-}" || -z "${R2_BUCKET:-}" ]]; then
-            echo "::notice::R2_* secrets are not set; skipping the Cloudflare R2 upload."
-            exit 1
-          fi
-          brew install rclone
-          export RCLONE_CONFIG_R2_TYPE=s3
-          export RCLONE_CONFIG_R2_PROVIDER=Cloudflare
-          export RCLONE_CONFIG_R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID"
-          export RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
-          export RCLONE_CONFIG_R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          export RCLONE_CONFIG_R2_ACL=private
-          export RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
-          NAME="NxNative-${DM_GAME:-game}-$(date -u +%Y%m%d-%H%M).ipa"
-          DEST="R2:${R2_BUCKET}/NxNative-IPA/${NAME}"
-          rclone copyto "$RUNNER_TEMP/NxNative.ipa" "$DEST" \
-            --s3-chunk-size 64M --s3-upload-concurrency 8 \
-            --retries 5 --low-level-retries 20 -v --stats 60s
-          echo "Uploaded to R2: ${R2_BUCKET}/NxNative-IPA/${NAME}"
-          # A private download link that expires in 7 days (the S3 maximum).
-          LINK="$(rclone link "$DEST" --expire 7d)"
-          echo "::add-mask::$LINK"
-          {
-            echo "### IPA download (private link, valid 7 days)"
-            echo
-            echo "$LINK"
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "The download link is on this run's Summary page."
-
       - name: Upload IPA
-        if: success() && steps.r2.outcome != 'success'
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: NxNative-IPA-${{ inputs.device == 'iPhone 15 or older (BC fallback)' && 'BC-Fallback' || 'Standard' }}
           path: ${{ runner.temp }}/NxNative.ipa
           if-no-files-found: error
           retention-days: 7
-          compression-level: 0
 
       - name: Upload build logs if available
         if: always()

@@ -623,12 +623,15 @@ jobs:
           echo "IPA successfully created: $OUTPUT"
           ls -lh "$OUTPUT"
 
-      - name: Upload IPA
+      - name: Upload IPA (not zipped)
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: NxNative-IPA-${{ inputs.device == 'iPhone 15 or older (BC fallback)' && 'BC-Fallback' || 'Standard' }}
+          # archive: false uploads the single .ipa file as it is, so the
+          # download is the .ipa itself, not a .zip. (The artifact is named
+          # after the file; the name input is ignored in this mode.)
           path: ${{ runner.temp }}/NxNative.ipa
+          archive: false
           if-no-files-found: error
           retention-days: 7
 

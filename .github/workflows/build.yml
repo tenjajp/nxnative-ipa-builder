@@ -167,12 +167,12 @@ jobs:
           brew install xcodegen zstd spirv-cross glslang unar
           python -m pip install --upgrade pip
           python -m pip install \
-            lz4 "capstone>=5,<6" fonttools zbic backports.zstd gdown
+            lz4 "capstone>=5,<6" fonttools zbic backports.zstd gdown nsz
           echo "Python used for the build: $(command -v python)"
           python - <<'PY'
           import importlib, sys
           missing = []
-          for m in ("lz4", "capstone", "fontTools", "zbic", "backports.zstd", "gdown"):
+          for m in ("lz4", "capstone", "fontTools", "zbic", "backports.zstd", "gdown", "nsz"):
               try:
                   importlib.import_module(m)
               except Exception as e:
@@ -326,6 +326,48 @@ jobs:
                       f"Invalid {suffix} package signature: {path.name}"
                   )
 
+          def looks_like_xcz(path):
+              """An XCZ is an XCI whose secure partition holds .ncz files (compressed
+              NCAs). Read the card header's HFS0 tree to tell the two apart."""
+              import struct
+
+              def hfs0(f, offset):
+                  f.seek(offset)
+                  head = f.read(16)
+                  if len(head) != 16 or head[:4] != b"HFS0":
+                      return None
+                  count, strsize = struct.unpack_from("<II", head, 4)
+                  if count > 4096 or strsize > 0x100000:
+                      return None
+                  entries = f.read(count * 0x40)
+                  strings = f.read(strsize)
+                  if len(entries) != count * 0x40:
+                      return None
+                  data_start = offset + 16 + count * 0x40 + strsize
+                  out = []
+                  for i in range(count):
+                      off, size, name_off = struct.unpack_from("<QQI", entries, i * 0x40)
+                      end = strings.find(b"\0", name_off)
+                      name = strings[name_off:end].decode(errors="replace") if end >= 0 else ""
+                      out.append((name, data_start + off, size))
+                  return out
+
+              try:
+                  with path.open("rb") as f:
+                      f.seek(0x130)
+                      (root_off,) = struct.unpack("<Q", f.read(8))
+                      root = hfs0(f, root_off)
+                      if not root:
+                          return False
+                      for name, off, _size in root:
+                          if name != "secure":
+                              continue
+                          files = hfs0(f, off)
+                          return any(n.lower().endswith(".ncz") for n, _o, _s in (files or []))
+              except (OSError, struct.error):
+                  pass
+              return False
+
           def add_package(source, label):
               target = game_dir / source.name
 
@@ -397,7 +439,7 @@ jobs:
                   if signature[:4] == b"PFS0":
                       extension = ".nsp"
                   elif signature[0x100:0x104] == b"HEAD":
-                      extension = ".xci"
+                      extension = ".xcz" if looks_like_xcz(source) else ".xci"
                   else:
                       raise SystemExit(
                           f"{label} is not a recognized RAR archive "

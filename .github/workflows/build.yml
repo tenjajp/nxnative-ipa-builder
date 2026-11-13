@@ -106,7 +106,7 @@ jobs:
           )
           print("Patched dm/ios/Sources/DmGamepad.m")
           PY
-          grep -n -B1 -A3 "deviceMotionBody = body" dm/ios/Sources/DmGamepad.m | cut -c1-140
+          grep -n -B1 -A3 "deviceMotionBody = body" dm/ios/Sources/DmGamepad.m | cut -c1-140 || true
 
       - name: Patch MetalFX iOS 27-only properties for older Xcode SDKs
         shell: bash
@@ -161,7 +161,7 @@ jobs:
           )
           print("Patched dm/gfx/nvn/nvn_mtl.m")
           PY
-          grep -n -B1 -A1 "colorContentOffsetX\|__IPHONE_27_0" dm/gfx/nvn/nvn_mtl.m | cut -c1-140
+          grep -n -B1 -A1 "colorContentOffsetX\|__IPHONE_27_0" dm/gfx/nvn/nvn_mtl.m | cut -c1-140 || true
 
       - name: Install dependencies
         shell: bash

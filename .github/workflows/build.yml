@@ -17,13 +17,29 @@ on:
         required: false
         type: string
         default: ""
+      romfs_mode:
+        description: "Game files: bundled inside the IPA (default), or separate = small IPA plus a RomFS.img you copy to the app's Documents folder"
+        required: true
+        type: choice
+        default: "bundle (game inside the IPA)"
+        options:
+          - "bundle (game inside the IPA)"
+          - "separate (small IPA + RomFS.img)"
+      xcode:
+        description: "Toolchain: 26.6 on macos-latest (the tested path), or Xcode 27.2 on the xcode-27 runner (iOS 27 SDK)"
+        required: true
+        type: choice
+        default: "Xcode 26.6 (macos-latest)"
+        options:
+          - "Xcode 26.6 (macos-latest)"
+          - "Xcode 27.2 (xcode-27)"
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ startsWith(inputs.xcode, 'Xcode 27') && 'xcode-27' || 'macos-latest' }}
     timeout-minutes: 360
 
     steps:
@@ -54,10 +70,10 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      - name: Select Xcode 26.6
+      - name: Select Xcode (26.6 or 27.2)
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: "26.6"
+          xcode-version: ${{ startsWith(inputs.xcode, 'Xcode 27') && '27.2' || '26.6' }}
 
       - name: Patch iOS 27-only API for older Xcode SDKs
         shell: bash
@@ -163,6 +179,71 @@ jobs:
           PY
           grep -n -B1 -A1 "colorContentOffsetX\|__IPHONE_27_0" dm/gfx/nvn/nvn_mtl.m | cut -c1-140 || true
 
+      - name: Patch MetalFX reactive-mask property for older Xcode SDKs
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import re, sys
+          from pathlib import Path
+          path = Path("dm/gfx/nvn/nvn_mtl.m")
+          if not path.is_file():
+              print("::warning::dm/gfx/nvn/nvn_mtl.m not found; nothing to patch."); sys.exit(0)
+          text = path.read_text(encoding="utf-8")
+          if re.search(r"#if[^\n]*__IPHONE_27_0[^\n]*\n[^\n]*reactiveMaskTextureUsage", text):
+              print("::notice::reactiveMaskTextureUsage already guarded."); sys.exit(0)
+          if "reactiveMaskTextureUsage" not in text:
+              print("::notice::No reactiveMaskTextureUsage use; nothing to patch."); sys.exit(0)
+          pat = re.compile(r"^([ \t]*)if \(@available\(macOS 27\.0, iOS 27\.0, \*\)\) (\w+) = sc\.reactiveMaskTextureUsage;[^\n]*\n", re.M)
+          def rep(m):
+              ind = m.group(1)
+              return (f"#if defined(__IPHONE_27_0)\n{m.group(0)}#else\n{ind}if (0) {{}}\n#endif\n")
+          new, n = pat.subn(rep, text)
+          left = len(re.findall(r"reactiveMaskTextureUsage", new)) - n
+          if n == 0 or left != 0:
+              print(f"::error::reactiveMaskTextureUsage: patched {n}, unexpected shape; not patched."); sys.exit(1)
+          path.write_text(new, encoding="utf-8")
+          print(f"::notice::Guarded {n} reactiveMaskTextureUsage use(s) for older SDKs.")
+          PY
+
+      - name: Patch MetalFX output-resolution motion vectors for older Xcode SDKs
+        if: ${{ !startsWith(inputs.xcode, 'Xcode 27') }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import re, sys
+          from pathlib import Path
+          path = Path("dm/gfx/nvn/nvn_mtl.m")
+          if not path.is_file():
+              print("::warning::dm/gfx/nvn/nvn_mtl.m not found; nothing to patch."); sys.exit(0)
+          text = path.read_text(encoding="utf-8")
+          name = "outputResolutionMotionVectorsEnabled"
+          if name not in text:
+              print(f"::notice::No {name} use; nothing to patch."); sys.exit(0)
+          if re.search(r"#if[^\n]*__IPHONE_27_0[^\n]*\n[^\n]*" + name, text):
+              print(f"::notice::{name} already guarded."); sys.exit(0)
+          # One-line statements such as:  d.outputResolutionMotionVectorsEnabled = YES;
+          # (optionally behind an if) become an empty statement on SDKs without the property.
+          pat = re.compile(r"^([ \t]*)([^\n#]*\b\w+\." + name + r"\s*=\s*[^;\n]+;[^\n]*)\n", re.M)
+          def rep(m):
+              ind = m.group(1)
+              return f"#if defined(__IPHONE_27_0)\n{m.group(0)}#else\n{ind};\n#endif\n"
+          new, n = pat.subn(rep, text)
+          left = len(re.findall(name, new)) - n
+          if n == 0:
+              print(f"::error::{name}: no use matched the expected shape; not patched.")
+              for i, l in enumerate(text.splitlines(), 1):
+                  if name in l: print(f"  line {i}: {l.strip()[:150]}")
+              sys.exit(1)
+          path.write_text(new, encoding="utf-8")
+          print(f"::notice::Guarded {n} {name} use(s) for older SDKs.")
+          if left:
+              print(f"::warning::{left} other {name} mention(s) left as they are (comment, string or runtime lookup):")
+              for i, l in enumerate(new.splitlines(), 1):
+                  if name in l and not l.lstrip().startswith(("if (native_out_mv)", "if (@available")) and "= YES;" not in l and "= NO;" not in l:
+                      print(f"  line {i}: {l.strip()[:150]}")
+          PY
+          grep -n -B1 -A3 "outputResolutionMotionVectorsEnabled" dm/gfx/nvn/nvn_mtl.m | cut -c1-160 || true
+
       - name: Install dependencies
         shell: bash
         run: |
@@ -229,27 +310,34 @@ jobs:
           import sys
           from urllib.parse import urlparse, parse_qs
 
-          url = sys.argv[1].strip()
+          raw = sys.argv[1]
+          url = raw.strip().strip("\"'<>").strip()
+          # a pasted line may carry extra text: keep the first http(s) link
+          m0 = re.search(r"https?://\S+", url)
+          if m0:
+              url = m0.group(0)
           parsed = urlparse(url)
           query = parse_qs(parsed.query)
           file_id = None
+          idpat = r"[-A-Za-z0-9_]{20,}"
 
-          if parsed.netloc.lower() in (
-              "drive.google.com",
-              "www.drive.google.com",
-          ):
-              match = re.search(r"/file/d/([^/]+)", parsed.path)
-              if match:
-                  file_id = match.group(1)
-              elif query.get("id"):
-                  file_id = query["id"][0]
-
-          if not file_id and re.fullmatch(
-              r"[-A-Za-z0-9_]{20,}", url
-          ):
+          # any Google host (drive, docs, drive.usercontent...): /d/<id>, ?id=<id>
+          m = re.search(r"/d/(" + idpat + ")", parsed.path)
+          if m:
+              file_id = m.group(1)
+          elif query.get("id") and re.fullmatch(idpat, query["id"][0]):
+              file_id = query["id"][0]
+          elif re.fullmatch(idpat, url):
               file_id = url
 
           if not file_id:
+              kind = "folder link" if "/folders/" in parsed.path else "other"
+              sys.stderr.write(
+                  "Link shape (private parts hidden): "
+                  f"length={len(raw)}, host={parsed.netloc or 'none'}, "
+                  f"path_prefix={parsed.path[:12]!r}, kind={kind}, "
+                  f"has_id_query={'id' in query}, newlines={raw.count(chr(10))}\n"
+              )
               raise SystemExit(
                   "Could not extract a Google Drive file ID."
               )
@@ -308,6 +396,7 @@ jobs:
           rar_signatures = (
               b"Rar!\x1a\x07\x00",
               b"Rar!\x1a\x07\x01\x00",
+            b"PK\x03\x04",   # ZIP (unar extracts it too)
           )
 
           def validate_package(path):
@@ -381,6 +470,8 @@ jobs:
 
               validate_package(source)
               shutil.copy2(source, target)
+              with (work / "labels.tsv").open("a", encoding="utf-8") as lf:
+                  lf.write(f"{label}\t{target.name}\n")
 
               print(
                   f"Added {label}: {target.name} "
@@ -406,7 +497,7 @@ jobs:
                   extract_dir = work / f"extracted-{label}"
                   extract_dir.mkdir(parents=True, exist_ok=True)
 
-                  print(f"{label}: RAR archive detected; extracting.")
+                  print(f"{label}: RAR/ZIP archive detected; extracting.")
 
                   subprocess.run(
                       [
@@ -427,7 +518,7 @@ jobs:
                   if not packages:
                       raise SystemExit(
                           f"No NSP/XCI/NSZ/XCZ packages found "
-                          f"in the {label} RAR archive."
+                          f"in the {label} archive."
                       )
 
                   for package in packages:
@@ -459,6 +550,8 @@ jobs:
 
                   shutil.copy2(source, target)
                   validate_package(target)
+                  with (work / "labels.tsv").open("a", encoding="utf-8") as lf:
+                      lf.write(f"{label}\t{target.name}\n")
 
                   print(
                       f"Added direct package: {target.name} "
@@ -551,8 +644,20 @@ jobs:
 
           candidates = set()
 
+          # Only the game and the update tell the base title ID. A DLC package
+          # (even a "standalone" one) carries its own ID and must not count.
+          skip = set()
+          labels = root.parent / "nxnative" / "labels.tsv"
+          if labels.is_file():
+              for line in labels.read_text(encoding="utf-8").splitlines():
+                  label, _, name = line.partition("\t")
+                  if label == "dlc":
+                      skip.add(name)
+
           for path in root.iterdir():
               if not path.is_file() or path.suffix.lower() not in extensions:
+                  continue
+              if path.name in skip:
                   continue
 
               for name in pfs0_names(path):
@@ -631,6 +736,7 @@ jobs:
         shell: bash
         env:
           PYTHONUNBUFFERED: "1"
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/nxnative"
@@ -654,6 +760,16 @@ jobs:
             fi
           fi
 
+          if [[ "$ROMFS_MODE" == separate* ]]; then
+            HELP2="$(python scripts/build_ipa_from_nsp.py --help 2>&1 || true)"
+            if ! grep -q -- "--romfs" <<<"$HELP2"; then
+              echo "::error::This source has no --romfs option; use bundle mode."
+              exit 1
+            fi
+            echo "::notice::Separate mode: the IPA will not contain the game files."
+            EXTRA+=(--romfs separate --keep-extracted)
+          fi
+
           python scripts/build_ipa_from_nsp.py \
             "$GAME_DIR" \
             -k "$WORK/prod.keys" \
@@ -668,29 +784,64 @@ jobs:
           echo "IPA successfully created: $OUTPUT"
           ls -lh "$OUTPUT"
 
-      - name: Upload IPA (not zipped)
+      - name: Upload IPA to Cloudflare R2
+        id: r2
         if: success()
-        uses: actions/upload-artifact@v7
-        with:
-          # archive: false uploads the single .ipa file as it is, so the
-          # download is the .ipa itself, not a .zip. (The artifact is named
-          # after the file; the name input is ignored in this mode.)
-          path: ${{ runner.temp }}/NxNative.ipa
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
+        shell: bash
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_BUCKET: nxnative
+          DEVICE: ${{ inputs.device }}
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ACCOUNT_ID:-}" || -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+            echo "::error::R2 secrets are missing (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY)."
+            exit 1
+          fi
 
-      - name: Upload build logs if available
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: NxNative-Build-Logs
-          path: |
-            ${{ runner.temp }}/logs/
-            ${{ runner.temp }}/GameFiles/*_build/logs/
-            ${{ runner.temp }}/GameFiles/*_survey/
-          if-no-files-found: ignore
-          retention-days: 7
+          command -v aws >/dev/null 2>&1 || brew install awscli
+          aws configure set default.s3.multipart_chunksize 64MB
+          aws configure set default.s3.max_concurrent_requests 8
+
+          if [[ "$DEVICE" == *"BC fallback"* ]]; then TAG="BC"; else TAG="std"; fi
+          KEY="NxNative-IPA/NxNative-game-${TAG}-$(date -u +%Y%m%d-%H%M).ipa"
+
+          aws s3 cp "$RUNNER_TEMP/NxNative.ipa" "s3://${R2_BUCKET}/${KEY}" \
+            --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+          if [[ "${ROMFS_MODE:-}" == separate* ]]; then
+            IMG="$(find "$RUNNER_TEMP/GameFiles" -type f -iname 'RomFS.img' | head -1 || true)"
+            if [[ -z "$IMG" ]]; then
+              echo "::error::Separate mode, but RomFS.img was not found."
+              exit 1
+            fi
+            ls -lh "$IMG"
+            IMGKEY="NxNative-IPA/NxNative-game-${TAG}-$(date -u +%Y%m%d-%H%M)-RomFS.img"
+            aws s3 cp "$IMG" "s3://${R2_BUCKET}/${IMGKEY}" \
+              --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+            echo "Uploaded to R2: ${R2_BUCKET}/${IMGKEY}"
+          fi
+
+          echo "uploaded=true" >> "$GITHUB_OUTPUT"
+          echo "Uploaded to R2: ${R2_BUCKET}/${KEY}"
+
+      - name: Show xcodebuild errors if the build failed
+        if: failure()
+        shell: bash
+        run: |
+          for f in "$RUNNER_TEMP"/GameFiles/*_build/ipa/build/ios/pkg/build.log; do
+            [[ -f "$f" ]] || continue
+            echo "=== $f ==="
+            grep -n -E "error:|ld: |Undefined symbols|not found|duplicate symbol" "$f" | head -60 | cut -c1-300 || true
+            echo "--- last 40 lines ---"
+            tail -40 "$f" | cut -c1-300
+          done
 
       - name: Clean up downloaded files and keys
         if: always()
